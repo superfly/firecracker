@@ -32,7 +32,9 @@
 ///  mapping `RawFd`s to `EpollListener`s.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
+use std::fs;
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
@@ -348,6 +350,15 @@ impl VsockMuxer {
         let host_sock = UnixListener::bind(&host_sock_path)
             .and_then(|sock| sock.set_nonblocking(true).map(|_| sock))
             .map_err(VsockUnixBackendError::UnixBind)?;
+
+        // A socket bound without a pathname has no file to set permissions on.
+        let has_pathname = host_sock
+            .local_addr()
+            .is_ok_and(|addr| addr.as_pathname().is_some());
+        if has_pathname {
+            fs::set_permissions(&host_sock_path, fs::Permissions::from_mode(0o770))
+                .map_err(VsockUnixBackendError::UnixConnect)?;
+        }
 
         // The muxer creates the metrics instance for the vsock device and publishes it
         // globally, so that the logger can serialize it on flush.
