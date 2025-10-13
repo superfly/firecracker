@@ -364,6 +364,13 @@ impl VsockMuxer {
         // globally, so that the logger can serialize it on flush.
         let metrics = metrics::register();
 
+        // Start with a random local port so we don't reuse the same ports on snapshot restore.
+        // Connections are closed across snapshot/restore, but if the guest processes
+        // haven't yet handled the error and actually called close, any connection attempts
+        // that use the same client port will be reset by the guest kernel.
+        let local_port_last =
+            getrandom::u32().unwrap() & !HOST_PORT_RANGE_END | HOST_PORT_RANGE_START;
+
         let muxer = Self {
             cid,
             host_sock,
@@ -373,7 +380,7 @@ impl VsockMuxer {
             conn_map: HashMap::with_capacity(defs::MAX_CONNECTIONS),
             listener_map: HashMap::with_capacity(defs::MAX_CONNECTIONS + 1),
             killq: MuxerKillQ::new(),
-            local_port_last: (1u32 << 30) - 1,
+            local_port_last,
             local_port_set: HashSet::with_capacity(defs::MAX_CONNECTIONS),
             pending_connections: VecDeque::with_capacity(defs::MAX_CONNECTIONS),
             max_connections: defs::MAX_CONNECTIONS,
@@ -1287,7 +1294,7 @@ mod tests {
 
         // A host-initiated connection to the same guest port can't collide with a guest one.
         let (_stream, local_port) = ctx.local_connect(PEER_PORT);
-        assert_eq!(local_port, HOST_PORT_RANGE_START);
+        assert!((HOST_PORT_RANGE_START..HOST_PORT_RANGE_END).contains(&local_port));
         assert_eq!(ctx.muxer.conn_map.len(), 1);
     }
 

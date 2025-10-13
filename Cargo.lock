@@ -1760,6 +1760,7 @@ dependencies = [
  "event-manager",
  "gdbstub",
  "gdbstub_arch",
+ "getrandom",
  "imago",
  "itertools 0.15.0",
  "kvm-bindings",
