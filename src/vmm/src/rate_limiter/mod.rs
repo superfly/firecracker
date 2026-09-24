@@ -265,6 +265,20 @@ impl TokenBucket {
         self.budget = std::cmp::min(self.budget.saturating_add(tokens), self.size);
     }
 
+    /// Returns how long until the budget covers `tokens`, assuming no other consumption.
+    ///
+    /// Meant to be called right after `reduce()` failed, when the budget has just been
+    /// replenished up to `last_update`.
+    fn refill_delay(&self, tokens: u64) -> Duration {
+        let deficit = tokens.saturating_sub(self.budget);
+        if deficit == 0 {
+            return Duration::ZERO;
+        }
+        // `auto_replenish()` carries sub-token time in `last_update`; it counts towards the wait.
+        self.time_to_refill(deficit)
+            .saturating_sub(self.clock.now().saturating_duration_since(self.last_update))
+    }
+
     /// Returns the capacity of the token bucket.
     pub fn capacity(&self) -> u64 {
         self.size
@@ -335,6 +349,9 @@ pub struct RateLimiter {
     timer_fd: TimerFd,
     // Internal flag that quickly determines timer state.
     timer_active: Arc<AtomicBool>,
+    // When set, a depleted bucket arms the timer for the time its tokens take to refill,
+    // bounded below by this value. When unset, the timer always waits the fixed interval.
+    min_refill_delay: Option<Duration>,
 }
 
 impl PartialEq for RateLimiter {
@@ -396,6 +413,7 @@ impl RateLimiter {
             ops: ops_token_bucket,
             timer_fd: TimerFd::new(),
             timer_active: Arc::new(AtomicBool::new(false)),
+            min_refill_delay: None,
         }
     }
 
@@ -432,7 +450,21 @@ impl RateLimiter {
             ops: ops_token_bucket,
             timer_fd: TimerFd::new_mocked(clock),
             timer_active: Arc::new(AtomicBool::new(false)),
+            min_refill_delay: None,
         }
+    }
+
+    /// Arms the refill timer for the time a depleted bucket needs to cover the failed request,
+    /// but no less than `min_delay` and no more than the fixed refill interval.
+    ///
+    /// Without this, the limiter always waits the fixed refill interval once a bucket is empty.
+    pub fn set_min_refill_delay(&mut self, min_delay: Duration) {
+        self.min_refill_delay = Some(min_delay);
+    }
+
+    /// Returns the minimum refill delay, if adaptive refill timing is enabled.
+    pub fn min_refill_delay(&self) -> Option<Duration> {
+        self.min_refill_delay
     }
 
     // Arm the timer of the rate limiter with the provided `TimerState`.
@@ -463,8 +495,15 @@ impl RateLimiter {
                 // register a timer to replenish the bucket and resume processing;
                 // make sure there is only one running timer for this limiter.
                 BucketReduction::Failure => {
+                    let delay = match self.min_refill_delay {
+                        Some(min_delay) => bucket
+                            .refill_delay(tokens)
+                            .max(min_delay)
+                            .min(REFILL_TIMER_DURATION),
+                        None => REFILL_TIMER_DURATION,
+                    };
                     if !self.is_blocked() {
-                        self.activate_timer(REFILL_TIMER_DURATION);
+                        self.activate_timer(delay);
                     }
                     false
                 }
@@ -1042,6 +1081,90 @@ pub(crate) mod tests {
             let bytes_tb = l.get_token_bucket(TokenType::Ops).unwrap();
             assert_eq!(bytes_tb.budget(), 900);
         }
+    }
+
+    #[test]
+    fn test_token_bucket_refill_delay() {
+        // 1 token per millisecond.
+        let clock = MockClock::new();
+        let mut tb = TokenBucket::new_mocked(1000, 0, 1000, &clock).unwrap();
+        assert_eq!(tb.refill_delay(1000), Duration::ZERO);
+
+        assert_eq!(tb.reduce(1000), BucketReduction::Success);
+        assert_eq!(tb.refill_delay(10), Duration::from_millis(10));
+
+        // Time already accrued towards the next tokens shortens the wait.
+        clock.advance(Duration::from_millis(4));
+        assert_eq!(tb.refill_delay(10), Duration::from_millis(6));
+
+        // Only the deficit over the current budget needs to refill.
+        tb.force_replenish(8);
+        tb.last_update = clock.now();
+        assert_eq!(tb.refill_delay(10), Duration::from_millis(2));
+
+        // Time accrued past what the deficit needs leaves no wait.
+        clock.advance(Duration::from_millis(3));
+        assert_eq!(tb.refill_delay(10), Duration::ZERO);
+
+        // Rounds up to the nanosecond the token becomes available: 3 tokens per millisecond.
+        let mut tb = TokenBucket::new_mocked(3, 0, 1, &clock).unwrap();
+        assert_eq!(tb.reduce(3), BucketReduction::Success);
+        assert_eq!(tb.refill_delay(1), Duration::from_nanos(333_334));
+    }
+
+    // Checks that a blocked limiter's timer is armed for exactly `delay`.
+    fn assert_unblocks_after(l: &mut RateLimiter, clock: &MockClock, delay: Duration) {
+        assert!(l.is_blocked());
+        clock.advance(delay - Duration::from_nanos(1));
+        l.event_handler().unwrap_err();
+        assert!(l.is_blocked());
+        clock.advance(Duration::from_nanos(1));
+        l.event_handler().unwrap();
+        assert!(!l.is_blocked());
+    }
+
+    #[test]
+    fn test_rate_limiter_adaptive_refill_timer() {
+        let min_delay = Duration::from_millis(5);
+        let clock = MockClock::new();
+
+        // Bandwidth of 1 byte per millisecond: 20 missing bytes refill in 20ms.
+        let mut l = RateLimiter::new_mocked(1000, 0, 1000, 0, 0, 0, &clock);
+        assert_eq!(l.min_refill_delay(), None);
+        l.set_min_refill_delay(min_delay);
+        assert_eq!(l.min_refill_delay(), Some(min_delay));
+        assert!(l.consume(1000, TokenType::Bytes));
+        assert!(!l.consume(20, TokenType::Bytes));
+        // The limiter unblocks once those tokens are available, well before 100ms.
+        assert_unblocks_after(&mut l, &clock, Duration::from_millis(20));
+        assert!(l.consume(20, TokenType::Bytes));
+
+        // A tiny deficit still waits for the minimum delay.
+        let mut l = RateLimiter::new_mocked(1000, 0, 1000, 0, 0, 0, &clock);
+        l.set_min_refill_delay(min_delay);
+        assert!(l.consume(1000, TokenType::Bytes));
+        assert!(!l.consume(1, TokenType::Bytes));
+        assert_unblocks_after(&mut l, &clock, min_delay);
+
+        // A large deficit waits no longer than the fixed refill interval.
+        let mut l = RateLimiter::new_mocked(1000, 0, 1000, 0, 0, 0, &clock);
+        l.set_min_refill_delay(min_delay);
+        assert!(l.consume(1000, TokenType::Bytes));
+        assert!(!l.consume(500, TokenType::Bytes));
+        assert_unblocks_after(&mut l, &clock, REFILL_TIMER_DURATION);
+
+        // The ops bucket arms the timer from its own refill rate.
+        let mut l = RateLimiter::new_mocked(0, 0, 0, 1000, 0, 1000, &clock);
+        l.set_min_refill_delay(min_delay);
+        assert!(l.consume(1000, TokenType::Ops));
+        assert!(!l.consume(20, TokenType::Ops));
+        assert_unblocks_after(&mut l, &clock, Duration::from_millis(20));
+
+        // Without a minimum refill delay, the fixed interval is kept.
+        let mut l = RateLimiter::new_mocked(1000, 0, 1000, 0, 0, 0, &clock);
+        assert!(l.consume(1000, TokenType::Bytes));
+        assert!(!l.consume(1, TokenType::Bytes));
+        assert_unblocks_after(&mut l, &clock, REFILL_TIMER_DURATION);
     }
 
     #[test]
