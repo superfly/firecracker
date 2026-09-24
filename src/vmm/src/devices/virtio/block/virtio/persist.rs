@@ -124,8 +124,9 @@ impl Persist<'_> for VirtioBlock {
         state: &Self::State,
     ) -> Result<Self, Self::Error> {
         let is_read_only = state.virtio_state.avail_features & (1u64 << VIRTIO_BLK_F_RO) != 0;
-        let rate_limiter = RateLimiter::restore((), &state.rate_limiter_state)
+        let mut rate_limiter = RateLimiter::restore((), &state.rate_limiter_state)
             .map_err(VirtioBlockError::RateLimiter)?;
+        rate_limiter.set_min_refill_delay(RATE_LIMITER_MIN_REFILL_DELAY);
         let rate_limiter_config: RateLimiterConfig = (&rate_limiter).into();
         let num_queues = state
             .num_queues
@@ -327,6 +328,15 @@ mod tests {
         assert_eq!(
             restored_block.config().path_on_host,
             block.config().path_on_host
+        );
+        // The adaptive refill delay is device policy and must be reapplied on restore.
+        assert_eq!(
+            block.lock_rate_limiter().min_refill_delay(),
+            Some(RATE_LIMITER_MIN_REFILL_DELAY)
+        );
+        assert_eq!(
+            restored_block.lock_rate_limiter().min_refill_delay(),
+            Some(RATE_LIMITER_MIN_REFILL_DELAY)
         );
     }
 
