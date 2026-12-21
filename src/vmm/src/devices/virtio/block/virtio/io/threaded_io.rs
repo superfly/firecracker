@@ -11,10 +11,15 @@
 //!
 //! The event loop only sends the worker control messages: start and stop serving the queue, kick
 //! it, swap the backing file, and wait for it. Requests carry up to [`THREADED_SEG_MAX`] guest
-//! buffers each.
+//! buffers each. On read-only NBD drives a bounded pool issues aligned direct reads so that a
+//! remote miss cannot stall every other read. The original worker still owns the virtqueue and
+//! guest memory. It drains these reads before switching disks or returning the queue.
 
-use std::fs::File;
+mod reads;
+
+use std::fs::{File, OpenOptions};
 use std::mem::ManuallyDrop;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, BorrowedFd, FromRawFd, RawFd};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
@@ -23,6 +28,7 @@ use vm_memory::{GuestMemoryBackend, GuestMemoryError};
 use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use vmm_sys_util::eventfd::EventFd;
 
+use self::reads::Readers;
 use super::sync_io::file_discard_range;
 use super::{BlockIoError, RequestError};
 use crate::devices::virtio::block::virtio::metrics::BlockDeviceMetrics;
@@ -256,6 +262,46 @@ struct Active {
 }
 
 #[derive(Debug)]
+struct Read {
+    request: Request,
+    desc_idx: u16,
+    metrics: Arc<BlockDeviceMetrics>,
+}
+
+impl Read {
+    fn complete(self, active: &mut Active, data: std::io::Result<&[u8]>) {
+        let pending = self.request.to_pending_request(self.desc_idx);
+        let result = data.map_err(ThreadedIoError::Read).and_then(|bytes| {
+            let mut pos = 0;
+            for &(addr, len) in &self.request.segments {
+                let end = pos + len as usize;
+                active
+                    .mem
+                    .write_slice(&bytes[pos..end], addr)
+                    .map_err(ThreadedIoError::GuestMemory)?;
+                pos = end;
+            }
+            Ok(self.request.data_len)
+        });
+        let finished = pending.finish(
+            &active.mem,
+            result.map_err(|e| IoErr::FileEngine(BlockIoError::Threaded(e))),
+            &active.metrics,
+        );
+        active.add_used(finished);
+        active.publish();
+    }
+}
+
+fn filter_worker() {
+    if let Some(filter) = worker_seccomp_filter()
+        && let Err(err) = crate::seccomp::apply_filter(filter)
+    {
+        panic!("Failed to set the requested seccomp filters on the block IO worker: {err}");
+    }
+}
+
+#[derive(Debug)]
 struct Worker {
     file: File,
     epoll: Epoll,
@@ -263,15 +309,12 @@ struct Worker {
     control: mpsc::Receiver<Control>,
     replies: mpsc::Sender<Reply>,
     active: Option<Active>,
+    readers: Option<Readers<Read>>,
 }
 
 impl Worker {
     fn run(mut self) {
-        if let Some(filter) = worker_seccomp_filter()
-            && let Err(err) = crate::seccomp::apply_filter(filter)
-        {
-            panic!("Failed to set the requested seccomp filters on the block IO worker: {err}");
-        }
+        filter_worker();
 
         let mut events = [EpollEvent::default(); 4];
         loop {
@@ -287,10 +330,29 @@ impl Worker {
                 match event.data() {
                     CONTROL => {
                         let _ = self.control_evt.read();
+                        // Readers signal this eventfd after sending their result.
+                        // Consuming the event first avoids losing a concurrent wake.
+                        let mut resume = self.finish_reads(false);
                         while let Ok(control) = self.control.try_recv() {
+                            if !matches!(control, Control::Kick) {
+                                resume |= self.finish_reads(true);
+                            }
                             if !self.handle(control) {
                                 return;
                             }
+                        }
+                        // When all slots were full, pop_or_enable_notification
+                        // may not have armed another guest kick.
+                        if resume
+                            && self.active.as_ref().is_some_and(|active| {
+                                !active
+                                    .rate_limiter
+                                    .lock()
+                                    .expect("Poisoned block rate limiter lock")
+                                    .is_blocked()
+                            })
+                        {
+                            self.process_queue();
                         }
                     }
                     QUEUE => self.queue_event(),
@@ -299,6 +361,13 @@ impl Worker {
                 }
             }
         }
+    }
+
+    fn finish_reads(&mut self, drain: bool) -> bool {
+        if let (Some(readers), Some(active)) = (&mut self.readers, &mut self.active) {
+            return readers.complete(drain, |read, data| read.complete(active, data));
+        }
+        false
     }
 
     /// Handle a control message. Returns false when the worker has to exit.
@@ -319,6 +388,9 @@ impl Worker {
                 let result = unsafe { BorrowedFd::borrow_raw(fd) }
                     .try_clone_to_owned()
                     .map(|fd| {
+                        // Readers have drained. An updated disk can have a
+                        // different type or identity. Use the ordered path.
+                        self.readers = None;
                         self.file = File::from(fd);
                         if let Some(active) = self.active.as_mut() {
                             active.nsectors = nsectors;
@@ -448,8 +520,9 @@ impl Worker {
             return;
         };
         let mut used_any = false;
+        let mut submitted = false;
 
-        loop {
+        while !self.readers.as_ref().is_some_and(Readers::full) {
             let head = match active.queue.pop_or_enable_notification() {
                 Ok(Some(head)) => head,
                 Ok(None) => break,
@@ -462,7 +535,7 @@ impl Worker {
 
             let parsed = Request::parse_any(&head, &active.mem, active.nsectors, active.segmented);
             let finished = match parsed {
-                Ok(request) => {
+                Ok(mut request) => {
                     let limited = request.rate_limit(
                         &mut active
                             .rate_limiter
@@ -474,6 +547,34 @@ impl Worker {
                         active.queue.undo_pop();
                         active.metrics.rate_limiter_throttled_events.inc();
                         break;
+                    }
+                    if let Some(readers) = &mut self.readers {
+                        let offset = request.sector << SECTOR_SHIFT;
+                        let len = request.data_len as usize;
+                        if request.r#type == RequestType::In && reads::eligible(offset, len) {
+                            if request.segments.is_empty() {
+                                request.segments.push((request.data_addr, request.data_len));
+                            }
+                            // Like transfer(), reject a bad chain before touching any
+                            // guest buffer or issuing IO. Never reread guest descriptors.
+                            if request.segments.iter().all(|&(addr, size)| {
+                                active.mem.get_slice(addr, size as usize).is_ok()
+                            }) {
+                                readers.submit(
+                                    offset,
+                                    len,
+                                    Read {
+                                        request,
+                                        desc_idx: head.index,
+                                        metrics: active.metrics.clone(),
+                                    },
+                                );
+                                submitted = true;
+                                continue;
+                            }
+                        }
+                        // Keep flushes and requests that need buffered IO ordered.
+                        readers.complete(true, |read, data| read.complete(active, data));
                     }
                     execute(&self.file, active, request, head.index)
                 }
@@ -488,28 +589,34 @@ impl Worker {
             };
 
             used_any = true;
-            active
-                .queue
-                .add_used(finished.desc_idx, finished.num_bytes_to_mem)
-                .unwrap_or_else(|err| {
-                    error!(
-                        "Failed to add available descriptor head {}: {}",
-                        finished.desc_idx, err
-                    )
-                });
+            active.add_used(finished);
         }
-        active.queue.advance_used_ring_idx();
-
-        if used_any && active.queue.prepare_kick() {
-            active
-                .interrupt
-                .trigger(VirtioInterruptType::Queue(0))
-                .unwrap_or_else(|_| {
-                    active.metrics.event_fails.inc();
-                });
-        }
-        if !used_any {
+        if used_any {
+            active.publish();
+        } else if !submitted {
             active.metrics.no_avail_buffer.inc();
+        }
+    }
+}
+
+impl Active {
+    fn add_used(&mut self, finished: FinishedRequest) {
+        self.queue
+            .add_used(finished.desc_idx, finished.num_bytes_to_mem)
+            .unwrap_or_else(|err| {
+                error!(
+                    "Failed to add available descriptor head {}: {}",
+                    finished.desc_idx, err
+                )
+            });
+    }
+
+    fn publish(&mut self) {
+        self.queue.advance_used_ring_idx();
+        if self.queue.prepare_kick() {
+            self.interrupt
+                .trigger(VirtioInterruptType::Queue(0))
+                .unwrap_or_else(|_| self.metrics.event_fails.inc());
         }
     }
 }
@@ -586,6 +693,34 @@ pub struct ThreadedFileEngine {
 
 impl ThreadedFileEngine {
     pub fn from_file(file: File) -> Result<ThreadedFileEngine, ThreadedIoError> {
+        Self::build(file, None)
+    }
+
+    /// Keep the buffered descriptor for unaligned reads and disk management.
+    /// Only the read-only NBD image drive needs independent direct reads.
+    pub(crate) fn read_only(file: File, path: &str) -> Result<Self, ThreadedIoError> {
+        let direct = Self::open_nbd(&file, path);
+        Self::build(file, direct)
+    }
+
+    fn open_nbd(file: &File, path: &str) -> Option<File> {
+        let original = file.metadata().ok()?;
+        if !original.file_type().is_block_device() || libc::major(original.rdev()) != 43 {
+            return None;
+        }
+        let direct = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT | libc::O_NOCTTY | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
+        let opened = direct.metadata().ok()?;
+        (original.dev() == opened.dev()
+            && original.ino() == opened.ino()
+            && original.rdev() == opened.rdev())
+        .then_some(direct)
+    }
+
+    fn build(file: File, direct: Option<File>) -> Result<Self, ThreadedIoError> {
         let control_evt = EventFd::new(libc::EFD_NONBLOCK).map_err(ThreadedIoError::EventFd)?;
         let worker_control_evt = control_evt.try_clone().map_err(ThreadedIoError::EventFd)?;
         // Before the worker applies its seccomp filter, which does not allow creating it.
@@ -602,7 +737,28 @@ impl ThreadedFileEngine {
         let (control, worker_control) = mpsc::channel();
         let (worker_replies, replies) = mpsc::channel();
 
+        let readers = direct.and_then(|direct| {
+            let event = control_evt.try_clone().ok()?;
+            Readers::new(
+                filter_worker,
+                move |read: &Read, offset, buf| {
+                    let _metric = read.metrics.read_agg.record_latency_metrics();
+                    reads::read_at(&direct, offset, buf)
+                },
+                move || {
+                    // A saturated eventfd already has a wake queued.
+                    while let Err(err) = event.write(1) {
+                        if err.kind() != std::io::ErrorKind::Interrupted {
+                            break;
+                        }
+                    }
+                },
+            )
+            .map_err(|err| error!("Falling back to ordered NBD reads: {err}"))
+            .ok()
+        });
         let worker = Worker {
+            readers,
             file: worker_file,
             epoll,
             control_evt: worker_control_evt,
@@ -887,6 +1043,103 @@ mod tests {
             ),
             Err(ThreadedIoError::Read(_))
         ));
+    }
+
+    #[test]
+    fn test_nbd_reader_queue() {
+        use std::os::unix::fs::FileExt;
+        use std::time::{Duration, Instant};
+
+        use crate::devices::virtio::block::virtio::{
+            RequestHeader, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_T_IN,
+        };
+        use crate::devices::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
+        use crate::devices::virtio::test_utils::{VirtQueue, default_interrupt, default_mem};
+
+        let file = TempFile::new().unwrap().into_file();
+        file.write_all_at(&[0x5a; 4096], 0).unwrap();
+        // A regular disk cannot opt in. Inject the reader descriptor only
+        // for this test so it also runs on a builder without NBD devices.
+        assert!(ThreadedFileEngine::open_nbd(&file, "/missing").is_none());
+        let mut engine = ThreadedFileEngine::build(file.try_clone().unwrap(), Some(file)).unwrap();
+        let event = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        let mem = default_mem();
+        let vq = VirtQueue::new(GuestAddress(0), &mem, 32);
+        let mut queue = vq.create_queue();
+        queue.enable_notif_suppression();
+        let mut limiter = RateLimiter::default();
+        let serve = |queue| Serving {
+            queue,
+            queue_evt: event.as_raw_fd(),
+            mem: mem.clone(),
+            interrupt: default_interrupt(),
+            metrics: Arc::new(BlockDeviceMetrics::default()),
+            nsectors: 16,
+            image_id: [0; VIRTIO_BLK_ID_BYTES as usize],
+            segmented: true,
+            drive_id: "test".to_string(),
+            discard: false,
+        };
+        let post = |n: u16, sector, bad| {
+            let head = n * 4;
+            let h = 0x1000 + u64::from(n) * 16;
+            let data = 0x2001 + u64::from(n) * 0x1100;
+            let status = 0x1800 + u64::from(n);
+            let write = VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE;
+            mem.write_obj(RequestHeader::new(VIRTIO_BLK_T_IN, sector), GuestAddress(h))
+                .unwrap();
+            mem.write_obj(0xffu8, GuestAddress(status)).unwrap();
+            let second = if bad { 0x10000 } else { data + 173 };
+            vq.dtable[usize::from(head)].set(h, 16, VIRTQ_DESC_F_NEXT, head + 1);
+            vq.dtable[usize::from(head + 1)].set(data, 173, write, head + 2);
+            vq.dtable[usize::from(head + 2)].set(second, 4096 - 173, write, head + 3);
+            vq.dtable[usize::from(head + 3)].set(status, 1, VIRTQ_DESC_F_WRITE, 0);
+            vq.avail.ring[usize::from(n)].set(head);
+        };
+        // One kick for more than a pool's worth of reads. One has a valid
+        // disk range but no backing bytes, another has a bad second buffer.
+        for n in 0..7 {
+            post(n, if n == 5 { 8 } else { 0 }, n == 6);
+        }
+        vq.avail.idx.set(7);
+        engine.start(serve(queue), &mut limiter).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while vq.used.idx.get() != 7 {
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let queue = engine.stop(&mut limiter).unwrap().unwrap();
+        assert_eq!(queue.next_avail, queue.next_used);
+        let mut ids: Vec<_> = (0..7).map(|n| vq.used.ring[n].get().id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [0, 4, 8, 12, 16, 20, 24]);
+        let check = |n: u64, byte, status| {
+            let mut data = [0u8; 4096];
+            mem.read_slice(&mut data, GuestAddress(0x2001 + n * 0x1100))
+                .unwrap();
+            assert!(data.iter().all(|&b| b == byte));
+            let actual = mem.read_obj::<u8>(GuestAddress(0x1800 + n)).unwrap();
+            assert_eq!(u32::from(actual), status);
+        };
+        for n in 0..5 {
+            check(n, 0x5a, VIRTIO_BLK_S_OK);
+        }
+        check(5, 0, VIRTIO_BLK_S_IOERR);
+        check(6, 0, VIRTIO_BLK_S_IOERR);
+
+        // Resume after changing the backing file. No stale direct descriptor
+        // may be used even at a previously read offset.
+        let replacement = TempFile::new().unwrap().into_file();
+        replacement.write_all_at(&[0x3c; 4096], 0).unwrap();
+        engine.update_file(replacement).unwrap();
+        engine.update_disk(8, [0; VIRTIO_BLK_ID_BYTES as usize]).unwrap();
+        post(7, 0, false);
+        vq.avail.idx.set(8);
+        engine.start(serve(queue), &mut limiter).unwrap();
+        engine.drain(false).unwrap();
+        assert_eq!(vq.used.idx.get(), 8);
+        check(7, 0x3c, VIRTIO_BLK_S_OK);
+        engine.stop(&mut limiter).unwrap();
     }
 
     #[test]
