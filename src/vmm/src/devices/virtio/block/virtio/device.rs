@@ -106,10 +106,17 @@ impl DiskProperties {
         let disk_size = Self::file_size(&disk_image_path, &mut disk_image)?;
         let image_id = Self::build_disk_image_id(&disk_image);
 
+        let file_engine = if is_disk_read_only && file_engine_type == FileEngineType::Threaded {
+            block_io::ThreadedFileEngine::read_only(disk_image, &disk_image_path)
+                .map(FileEngine::Threaded)
+                .map_err(block_io::BlockIoError::Threaded)
+        } else {
+            FileEngine::from_file(disk_image, file_engine_type)
+        }
+        .map_err(VirtioBlockError::FileEngine)?;
         Ok(Self {
             file_path: disk_image_path,
-            file_engine: FileEngine::from_file(disk_image, file_engine_type)
-                .map_err(VirtioBlockError::FileEngine)?,
+            file_engine,
             nsectors: disk_size >> SECTOR_SHIFT,
             image_id,
         })
