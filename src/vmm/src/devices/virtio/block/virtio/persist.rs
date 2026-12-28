@@ -38,6 +38,8 @@ pub enum FileEngineTypeState {
     Sync,
     /// Async File Engine.
     Async,
+    /// Sync File Engine on worker threads.
+    Threaded,
 }
 
 impl From<FileEngineType> for FileEngineTypeState {
@@ -45,6 +47,7 @@ impl From<FileEngineType> for FileEngineTypeState {
         match file_engine_type {
             FileEngineType::Sync => FileEngineTypeState::Sync,
             FileEngineType::Async => FileEngineTypeState::Async,
+            FileEngineType::Threaded => FileEngineTypeState::Threaded,
         }
     }
 }
@@ -54,6 +57,7 @@ impl From<FileEngineTypeState> for FileEngineType {
         match file_engine_type_state {
             FileEngineTypeState::Sync => FileEngineType::Sync,
             FileEngineTypeState::Async => FileEngineType::Async,
+            FileEngineTypeState::Threaded => FileEngineType::Threaded,
         }
     }
 }
@@ -258,6 +262,14 @@ mod tests {
             FileEngineTypeState::Sync,
             FileEngineTypeState::from(FileEngineType::Sync)
         );
+        assert_eq!(
+            FileEngineTypeState::Threaded,
+            FileEngineTypeState::from(FileEngineType::Threaded)
+        );
+        assert_eq!(
+            FileEngineType::Threaded,
+            FileEngineTypeState::Threaded.into()
+        );
         assert_eq!(FileEngineType::Async, FileEngineTypeState::Async.into());
         assert_eq!(FileEngineType::Sync, FileEngineTypeState::Sync.into());
         // Test default impl.
@@ -349,6 +361,37 @@ mod tests {
             assert_eq!(restored.queue_config(0), block.queue_config(0));
             assert_eq!(restored.file_engine_type(), engine);
         }
+    }
+
+    #[test]
+    fn test_threaded_engine_persistence() {
+        let disk = TempFile::new().unwrap();
+        disk.as_file().set_len(0x1000).unwrap();
+        let disk_path = disk.as_path().to_str().unwrap().to_string();
+        let mut block = default_block_with_path(disk_path, FileEngineType::Threaded);
+        block.spawn_worker(Arc::new(vec![])).unwrap();
+        let mem = default_mem();
+        let vq = VirtQueue::new(GuestAddress(0), &mem, BLOCK_QUEUE_SIZE);
+        set_queue(&mut block, 0, vq.create_queue());
+        block.set_acked_features(block.avail_features());
+        block.activate(mem.clone(), default_interrupt()).unwrap();
+        assert!(block.is_threaded_active());
+        block.prepare_save();
+
+        let state = block.save();
+        let serialized = bitcode::serialize(&state).unwrap();
+        let restored_state = bitcode::deserialize(&serialized).unwrap();
+        let mut restored =
+            VirtioBlock::restore(BlockConstructorArgs { mem: mem.clone() }, &restored_state)
+                .unwrap();
+
+        // The restored drive is on a worker thread again, as the engine it was created with.
+        assert_eq!(restored.file_engine_type(), FileEngineType::Threaded);
+        assert_eq!(restored.config(), block.config());
+        assert_eq!(restored.avail_features(), block.avail_features());
+        restored.spawn_worker(Arc::new(vec![])).unwrap();
+        restored.activate(mem, default_interrupt()).unwrap();
+        assert!(restored.is_threaded_active());
     }
 
     #[test]

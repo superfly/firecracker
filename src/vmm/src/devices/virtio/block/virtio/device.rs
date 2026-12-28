@@ -56,6 +56,8 @@ pub enum FileEngineType {
     /// Use a Sync engine, based on blocking system calls.
     #[default]
     Sync,
+    /// Use a Sync engine on worker threads: one, unless `num_queues` asks for more.
+    Threaded,
 }
 
 /// Helper object for setting up all `Block` fields derived from its backing file.
@@ -538,6 +540,11 @@ impl VirtioBlock {
 
         if config.discard && config.file_engine_type == FileEngineType::Async {
             return Err(VirtioBlockError::DiscardAsyncUnsupported);
+        }
+
+        // A set `num_queues` is what puts a drive on worker threads.
+        if config.file_engine_type == FileEngineType::Threaded {
+            config.num_queues.get_or_insert(NonZeroU16::MIN);
         }
 
         let num_queues = config
@@ -2575,6 +2582,45 @@ mod tests {
         assert_eq!(block.queue_config(0).unwrap().size, vq.size());
         assert!(block.queue_config_mut(0).is_some());
         assert!(block.queue_event(0).is_some());
+    }
+
+    #[test]
+    fn test_threaded_engine() {
+        // The Threaded engine sets `num_queues` when the drive does not.
+        let block = default_block(FileEngineType::Threaded);
+        assert_eq!(block.config().num_queues, NonZeroU16::new(1));
+        assert_eq!(block.file_engine_type(), FileEngineType::Threaded);
+        assert!(matches!(block.disk().file_engine, FileEngine::Sync(_)));
+        let block = default_mq_block(FileEngineType::Threaded, 2);
+        assert_eq!(block.config().num_queues, NonZeroU16::new(2));
+
+        // With its worker spawned, as the device manager does for a drive with `num_queues`,
+        // it is activated on that worker and serves requests there.
+        let mut block = default_block(FileEngineType::Threaded);
+        block.spawn_worker(Arc::new(vec![])).unwrap();
+        let mem = default_mem();
+        let interrupt = default_interrupt();
+        let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+        let request = RequestDescriptorChain::new(&vq);
+        request.set_header(RequestHeader::new(VIRTIO_BLK_T_IN, 0));
+        mem.write_obj::<u32>(u32::MAX, GuestAddress(request.status_desc.addr.get()))
+            .unwrap();
+
+        set_queue(&mut block, 0, vq.create_queue());
+        block.activate(mem.clone(), interrupt.clone()).unwrap();
+        assert!(block.is_threaded_active());
+
+        // Control messages are handled in order: the worker serves the queue for the kick
+        // before it replies to the pause.
+        block.kick();
+        block.prepare_save();
+        assert_eq!(vq.used.idx.get(), 1);
+        assert_eq!(
+            mem.read_obj::<u8>(GuestAddress(request.status_desc.addr.get()))
+                .unwrap(),
+            u8::try_from(VIRTIO_BLK_S_OK).unwrap()
+        );
+        assert!(interrupt.has_pending_interrupt(VirtioInterruptType::Queue(0)));
     }
 
     #[test]
