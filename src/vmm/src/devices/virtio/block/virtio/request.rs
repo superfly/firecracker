@@ -233,6 +233,10 @@ const DISCARD_RANGE_SIZE: u32 = 16;
 const _: () = assert!(size_of::<DiscardWriteZeroes>() == DISCARD_RANGE_SIZE as usize);
 
 impl RequestHeader {
+    pub(super) fn type_and_sector(&self) -> (RequestType, u64) {
+        (RequestType::from(self.request_type), self.sector)
+    }
+
     pub fn new(request_type: u32, sector: u64) -> RequestHeader {
         RequestHeader {
             request_type,
@@ -261,8 +265,10 @@ pub struct Request {
     pub r#type: RequestType,
     pub data_len: u32,
     pub status_addr: GuestAddress,
-    sector: u64,
-    data_addr: GuestAddress,
+    pub(super) sector: u64,
+    pub(super) data_addr: GuestAddress,
+    /// The data buffers of a request parsed with `parse_segmented`, `data_len` bytes in total.
+    pub(super) segments: Vec<(GuestAddress, u32)>,
 }
 
 impl Request {
@@ -283,6 +289,7 @@ impl Request {
             data_addr: GuestAddress(0),
             data_len: 0,
             status_addr: GuestAddress(0),
+            segments: Vec::new(),
         };
 
         let data_desc;
@@ -444,13 +451,33 @@ impl Request {
         let res = match self.r#type {
             RequestType::In => {
                 let _metric = block_metrics.read_agg.record_latency_metrics();
-                disk.file_engine
-                    .read(self.offset(), mem, self.data_addr, self.data_len, pending)
+                if self.segments.is_empty() {
+                    disk.file_engine.read(
+                        self.offset(),
+                        mem,
+                        self.data_addr,
+                        self.data_len,
+                        pending,
+                    )
+                } else {
+                    disk.file_engine
+                        .read_segments(self.offset(), mem, &self.segments, pending)
+                }
             }
             RequestType::Out => {
                 let _metric = block_metrics.write_agg.record_latency_metrics();
-                disk.file_engine
-                    .write(self.offset(), mem, self.data_addr, self.data_len, pending)
+                if self.segments.is_empty() {
+                    disk.file_engine.write(
+                        self.offset(),
+                        mem,
+                        self.data_addr,
+                        self.data_len,
+                        pending,
+                    )
+                } else {
+                    disk.file_engine
+                        .write_segments(self.offset(), mem, &self.segments, pending)
+                }
             }
             RequestType::Discard => {
                 if !discard_supported {
@@ -1010,6 +1037,7 @@ mod tests {
             status_addr,
             sector: sector & (NUM_DISK_SECTORS - sectors_len),
             data_addr,
+            segments: Vec::new(),
         };
         let mut request_header = RequestHeader::new(virtio_request_id, request.sector);
 

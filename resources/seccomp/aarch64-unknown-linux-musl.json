@@ -1885,7 +1885,11 @@
             },
             {
                 "syscall": "preadv",
-                "comment": "Used by imago to read VMDK extents"
+                "comment": "Used by imago to read VMDK extents, and to read multi-buffer requests"
+            },
+            {
+                "syscall": "pwritev",
+                "comment": "Used to write multi-buffer requests"
             },
             {
                 "syscall": "epoll_ctl"
