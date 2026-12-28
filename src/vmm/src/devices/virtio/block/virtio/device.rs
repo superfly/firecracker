@@ -591,8 +591,11 @@ impl VirtioBlock {
             avail_features |= 1u64 << VIRTIO_BLK_F_DISCARD;
         }
 
+        avail_features |= Self::threaded_features(config.file_engine_type, config.image_format);
+
         let mut config_space = ConfigSpace {
             capacity: resources[0].disk.nsectors.to_le(),
+            seg_max: Self::threaded_seg_max(avail_features).to_le(),
             num_queues: num_queues.to_le(),
             ..Default::default()
         };
@@ -1003,6 +1006,7 @@ impl VirtioDevice for VirtioBlock {
                 rate_limiter: self.rate_limiter.clone(),
                 is_blocked,
                 discard_supported: self.acked_features & (1u64 << VIRTIO_BLK_F_DISCARD) != 0,
+                segmented: self.accepts_segments(),
                 active_state: ActiveState { mem, interrupt },
                 metrics: self.metrics.clone(),
             });
@@ -1019,6 +1023,7 @@ impl VirtioDevice for VirtioBlock {
                     rate_limiter: self.rate_limiter.clone(),
                     is_blocked: is_blocked.clone(),
                     discard_supported: self.acked_features & (1u64 << VIRTIO_BLK_F_DISCARD) != 0,
+                    segmented: self.accepts_segments(),
                     active_state: ActiveState {
                         mem: mem.clone(),
                         interrupt: interrupt.clone(),

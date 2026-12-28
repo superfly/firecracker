@@ -32,6 +32,8 @@ pub(crate) struct BlockWorker {
     pub(crate) rate_limiter: Arc<Mutex<RateLimiter>>,
     pub(crate) is_blocked: Arc<AtomicBool>,
     pub(crate) discard_supported: bool,
+    /// Whether requests may carry several data buffers.
+    pub(crate) segmented: bool,
     pub(crate) metrics: Arc<BlockDeviceMetrics>,
 }
 
@@ -136,8 +138,9 @@ impl BlockWorker {
 
         while let Some(head) = queue.pop_or_enable_notification()? {
             self.metrics.remaining_reqs_count.add(queue.len().into());
+            let (mem, segmented) = (&self.active_state.mem, self.segmented);
             let processing_result =
-                match Request::parse(&head, &self.active_state.mem, self.resources.disk.nsectors) {
+                match Request::parse_any(&head, mem, self.resources.disk.nsectors, segmented) {
                     Ok(request) => {
                         let is_rate_limited = {
                             let mut rate_limiter = rate_limiter
@@ -777,6 +780,7 @@ mod tests {
             rate_limiter: block.rate_limiter.clone(),
             is_blocked: block.lock_rate_limiter().clone_blocked_flag(),
             discard_supported: false,
+            segmented: false,
             metrics: block.metrics.clone(),
         };
         let handle = WorkerHandle::spawn(Arc::new(vec![]), queue_evt, "fc_test".into()).unwrap();
@@ -826,6 +830,7 @@ mod tests {
             rate_limiter: block.rate_limiter.clone(),
             is_blocked: block.lock_rate_limiter().clone_blocked_flag(),
             discard_supported: false,
+            segmented: false,
             metrics: block.metrics.clone(),
         };
         let handle = WorkerHandle::spawn(Arc::new(vec![]), queue_evt, "fc_test".into()).unwrap();

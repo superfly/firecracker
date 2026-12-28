@@ -21,7 +21,9 @@ use std::time::{Duration, Instant};
 
 use vmm::devices::virtio::block::virtio::device::{FileEngineType, VirtioBlock};
 use vmm::devices::virtio::block::virtio::test_utils::{default_block, set_queue, set_rate_limiter};
-use vmm::devices::virtio::block::virtio::{RequestHeader, VIRTIO_BLK_S_OK, VIRTIO_BLK_T_OUT};
+use vmm::devices::virtio::block::virtio::{
+    RequestHeader, VIRTIO_BLK_S_OK, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
+};
 use vmm::devices::virtio::device::VirtioDevice;
 use vmm::devices::virtio::generated::virtio_blk::{VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_T_DISCARD};
 use vmm::devices::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
@@ -140,6 +142,35 @@ fn discard_request(block: &VirtioBlock, vq: &VirtQueue, n: u16, sector: u64, num
     block.queue_event(0).unwrap().write(1).unwrap();
 }
 
+/// Put a read or write of sector 0 with two one-sector data buffers in the queue, as its `n`th
+/// request, in the four descriptors from `first` on, and notify the device. Returns where its
+/// status goes.
+fn two_buffer_request(
+    block: &VirtioBlock,
+    vq: &VirtQueue,
+    n: u16,
+    first: u16,
+    request_type: u32,
+) -> GuestAddress {
+    let (header, status) = (0x1800, 0x3000 + u64::from(n));
+    let data_flags = match request_type {
+        VIRTIO_BLK_T_IN => VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE,
+        _ => VIRTQ_DESC_F_NEXT,
+    };
+    vq.memory()
+        .write_obj(RequestHeader::new(request_type, 0), GuestAddress(header))
+        .unwrap();
+    vq.dtable[usize::from(first)].set(header, 16, VIRTQ_DESC_F_NEXT, first + 1);
+    vq.dtable[usize::from(first + 1)].set(0x2000, 512, data_flags, first + 2);
+    vq.dtable[usize::from(first + 2)].set(0x2400, 512, data_flags, first + 3);
+    vq.dtable[usize::from(first + 3)].set(status, 1, VIRTQ_DESC_F_WRITE, 0);
+    vq.memory().write_obj(0xffu8, GuestAddress(status)).unwrap();
+    vq.avail.ring[usize::from(n)].set(first);
+    vq.avail.idx.set(n + 1);
+    block.queue_event(0).unwrap().write(1).unwrap();
+    GuestAddress(status)
+}
+
 #[test]
 fn test_threaded_drive_under_vmm_seccomp() {
     let filter = seccomp_filter("vmm");
@@ -166,7 +197,7 @@ fn test_threaded_drive_under_vmm_seccomp() {
     let new_path = new_file.as_path().to_str().unwrap().to_string();
 
     thread::spawn(move || {
-        let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+        let vq = VirtQueue::new(GuestAddress(0), &mem, 32);
         set_queue(&mut block, 0, vq.create_queue());
         mem.write_slice(&[0x5a; 512], GuestAddress(0x2000)).unwrap();
         vmm::seccomp::apply_filter(&filter).unwrap();
@@ -204,6 +235,17 @@ fn test_threaded_drive_under_vmm_seccomp() {
         // can depends on the host's filesystem, so only the completion counts.
         discard_request(&block, &vq, 2, 4, 2);
         wait_for("the discard", || vq.used.idx.get() == 3);
+
+        // A write and a read with two data buffers each, which the worker transfers with
+        // vectored IO.
+        for (n, first, request_type) in [(3, 9, VIRTIO_BLK_T_OUT), (4, 13, VIRTIO_BLK_T_IN)] {
+            let status = two_buffer_request(&block, &vq, n, first, request_type);
+            wait_for("the two-buffer request", || vq.used.idx.get() == n + 1);
+            assert_eq!(
+                u32::from(mem.read_obj::<u8>(status).unwrap()),
+                VIRTIO_BLK_S_OK
+            );
+        }
 
         // The drive going away.
         drop(block);
