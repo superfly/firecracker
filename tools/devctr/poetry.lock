@@ -541,18 +541,15 @@ files = [
 
 [[package]]
 name = "click"
-version = "8.1.3"
+version = "8.5.1"
 description = "Composable command line interface toolkit"
 optional = false
-python-versions = ">=3.7"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "click-8.1.3-py3-none-any.whl", hash = "sha256:bb4d8133cb15a609f44e8213d9b391b0809795062913b383c62be0ee95b1db48"},
-    {file = "click-8.1.3.tar.gz", hash = "sha256:7682dc8afb30297001674575ea00d1814d808d6a36af415a82bd481d37ba7b8e"},
+    {file = "click-8.5.1-py3-none-any.whl", hash = "sha256:8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37"},
+    {file = "click-8.5.1.tar.gz", hash = "sha256:9bbfada76703fd1d784b83eea012e3e8c6a001a876543ef104fa56aaaeb072b4"},
 ]
-
-[package.dependencies]
-colorama = {version = "*", markers = "platform_system == \"Windows\""}
 
 [[package]]
 name = "colorama"
@@ -561,7 +558,7 @@ description = "Cross-platform colored terminal text."
 optional = false
 python-versions = "!=3.0.*,!=3.1.*,!=3.2.*,!=3.3.*,!=3.4.*,!=3.5.*,!=3.6.*,>=2.7"
 groups = ["main"]
-markers = "platform_system == \"Windows\" or sys_platform == \"win32\""
+markers = "sys_platform == \"win32\""
 files = [
     {file = "colorama-0.4.6-py2.py3-none-any.whl", hash = "sha256:4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6"},
     {file = "colorama-0.4.6.tar.gz", hash = "sha256:08695f5cb7ed6e0531a20572697297273c47b8cae5a63ffc6d6ed5c201be6e44"},
@@ -961,21 +958,6 @@ files = [
 ]
 
 [[package]]
-name = "gitlint"
-version = "0.19.1"
-description = "Git commit message linter written in python, checks your commit messages for style."
-optional = false
-python-versions = ">=3.7"
-groups = ["main"]
-files = [
-    {file = "gitlint-0.19.1-py3-none-any.whl", hash = "sha256:26bb085959148d99fbbc178b4e56fda6c3edd7646b7c2a24d8ee1f8e036ed85d"},
-    {file = "gitlint-0.19.1.tar.gz", hash = "sha256:b5b70fb894e80849b69abbb65ee7dbb3520fc3511f202a6e6b6ddf1a71ee8f61"},
-]
-
-[package.dependencies]
-gitlint-core = {version = "0.19.1", extras = ["trusted-deps"]}
-
-[[package]]
 name = "gitlint-core"
 version = "0.19.1"
 description = "Git commit message linter written in python, checks your commit messages for style."
@@ -988,18 +970,9 @@ files = [
 ]
 
 [package.dependencies]
-arrow = [
-    {version = ">=1"},
-    {version = "1.2.3", optional = true, markers = "extra == \"trusted-deps\""},
-]
-click = [
-    {version = ">=8"},
-    {version = "8.1.3", optional = true, markers = "extra == \"trusted-deps\""},
-]
-sh = [
-    {version = ">=1.13.0", markers = "sys_platform != \"win32\""},
-    {version = "1.14.3", optional = true, markers = "sys_platform != \"win32\" and extra == \"trusted-deps\""},
-]
+arrow = ">=1"
+click = ">=8"
+sh = {version = ">=1.13.0", markers = "sys_platform != \"win32\""}
 
 [package.extras]
 trusted-deps = ["arrow (==1.2.3)", "click (==8.1.3)", "sh (==1.14.3) ; sys_platform != \"win32\""]
@@ -2046,7 +2019,7 @@ numpy = [
     {version = ">=2.3.3", markers = "python_version >= \"3.14\""},
 ]
 python-dateutil = ">=2.9.0"
-tzdata = {version = "*", markers = "sys_platform == \"emscripten\""}
+tzdata = {version = "*", markers = "sys_platform == \"win32\" or sys_platform == \"emscripten\""}
 
 [package.extras]
 all = ["fastparquet (>=2024.11.0)", "pandas[aws,clipboard,compression,computation,excel,feather,fss,gcp,hdf5,html,iceberg,mysql,output-formatting,parquet,performance,plot,postgresql,pyarrow,spss,sql-other,test,timezone,xml]"]
@@ -3610,14 +3583,15 @@ test = ["pytest"]
 
 [[package]]
 name = "sh"
-version = "1.14.3"
+version = "2.4.0"
 description = "Python subprocess replacement"
 optional = false
-python-versions = "*"
+python-versions = "<4.0,>=3.10"
 groups = ["main"]
 markers = "sys_platform != \"win32\""
 files = [
-    {file = "sh-1.14.3.tar.gz", hash = "sha256:e4045b6c732d9ce75d571c79f5ac2234edd9ae4f5fa9d59b09705082bdca18c7"},
+    {file = "sh-2.4.0-py3-none-any.whl", hash = "sha256:98eba32eeb5ecdd310668737d7461e668afc42b273550d0bc198a1c5c2b1ab36"},
+    {file = "sh-2.4.0.tar.gz", hash = "sha256:a250aef68509ed93419c9a1d90b0647cd5cbe26107ba94d3717ef5b6d595ffd9"},
 ]
 
 [[package]]
@@ -3948,4 +3922,4 @@ propcache = ">=0.2.1"
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.12.0"
-content-hash = "02cdb52cf9190dc75c85f21656a7290b3a3b5df350bba3c93d8615d9b57e1fbf"
+content-hash = "e2c1f47a25839677456961219d8f56cc61fcb8aeef152f734d778420be1a0d54"
