@@ -76,7 +76,9 @@ impl FileEngine {
             FileEngineType::Async => Ok(FileEngine::Async(
                 AsyncFileEngine::from_file(file).map_err(BlockIoError::Async)?,
             )),
-            FileEngineType::Sync => Ok(FileEngine::Sync(SyncFileEngine::from_file(file))),
+            FileEngineType::Sync | FileEngineType::Threaded => {
+                Ok(FileEngine::Sync(SyncFileEngine::from_file(file)))
+            }
         }
     }
 

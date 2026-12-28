@@ -17,10 +17,14 @@ throughput by taking better advantage of the block device hardware, which
 typically supports queue depths greater than 1.
 
 The block IO engine is configured via the PUT /drives API call (pre-boot only),
-with the `io_engine` field taking two possible values:
+with the `io_engine` field taking three possible values:
 
 - `Sync` (default)
 - `Async` (in [developer preview](../RELEASE_POLICY.md))
+- `Threaded`: `Sync`, with the drive's queues processed on dedicated host worker
+  threads rather than on the VMM thread. It is the same as `Sync` with
+  [`num_queues`](../block.md#threaded-mode-and-multiqueue) set, and sets it to
+  `1` when the drive does not.
 
 The `Sync` variant is the default, in order to provide backwards compatibility
 with older Firecracker versions.

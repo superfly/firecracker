@@ -95,6 +95,9 @@ The `io_engine` field selects the host-side IO backend:
 - `Sync` (default) — blocking `read`/`write` syscalls.
 - `Async` — `io_uring`-based, supports multiple in-flight requests. Requires
   host kernel >= 5.10.51. Currently in **developer preview**.
+- `Threaded` — the `Sync` backend on dedicated host worker threads, as if
+  `num_queues` were set: to `1` unless the drive sets it. See
+  [Threaded Mode and Multiqueue](#threaded-mode-and-multiqueue).
 
 See [block-io-engine.md](api_requests/block-io-engine.md) for more information.
 
