@@ -33,6 +33,9 @@ ORACLE_COPYRIGHT = "Copyright © 2020, Oracle and/or its affiliates."
 ORACLE_LICENSE = "SPDX-License-Identifier: Apache-2.0"
 TENCENT_COPYRIGHT = "Copyright (c) 2026 Tencent. All Rights Reserved."
 TENCENT_LICENSE = "SPDX-License-Identifier: Apache-2.0"
+FLY_COPYRIGHT_YEARS = range(2023, datetime.datetime.now().year + 1)
+FLY_COPYRIGHT = "Copyright {} Fly.io, Inc."
+FLY_LICENSE = "SPDX-License-Identifier: Apache-2.0"
 
 EXCLUDE = ["build", ".kernel", ".git"]
 
@@ -40,6 +43,13 @@ EXCLUDE = ["build", ".kernel", ".git"]
 def _has_amazon_copyright(string):
     for year in AMAZON_COPYRIGHT_YEARS:
         if AMAZON_COPYRIGHT.format(year) in string:
+            return True
+    return False
+
+
+def _has_fly_copyright(string):
+    for year in FLY_COPYRIGHT_YEARS:
+        if FLY_COPYRIGHT.format(year) in string:
             return True
     return False
 
@@ -105,6 +115,10 @@ def _validate_license(filename):
             and _look_for_license(file, TENCENT_LICENSE)
         )
 
+        has_fly_copyright = _has_fly_copyright(copyright_info) and _look_for_license(
+            file, FLY_LICENSE
+        )
+
         return (
             has_amazon_copyright
             or has_chromium_copyright
@@ -114,6 +128,7 @@ def _validate_license(filename):
             or has_rivos_copyright
             or has_oracle_copyright
             or has_tencent_copyright
+            or has_fly_copyright
         )
 
 

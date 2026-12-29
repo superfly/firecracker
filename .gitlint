@@ -1,5 +1,8 @@
 [general]
 regex-style-search=True
+# Patches carried on this branch keep the message their author wrote, so
+# neither a sign-off nor a body line length is enforced.
+ignore=body-requires-signature,body-max-line-length
 
 [title-max-length]
 line-length=72
